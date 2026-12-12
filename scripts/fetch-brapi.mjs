@@ -1,105 +1,163 @@
-// Busca o histórico diário do universo na brapi (/api/v2/stocks/historical) e grava data/b3.json.
-// Chave: variável de ambiente BRAPI_TOKEN (segredo do GitHub Actions). Nunca vai para o repositório nem para a página.
-// Uso: BRAPI_TOKEN=... node scripts/fetch-brapi.mjs [--mercado b3|cripto] [--symbols PETR4,VALE3] [--out arquivo.json]
-//   b3:     GET /api/v2/stocks/historical?symbols=...  → data/b3.json     (universo data/universo.txt, referência BOVA11)
-//   cripto: GET /api/v2/crypto?coin=...&currency=BRL   → data/cripto.json (universo data/cripto.txt, referência BTC)
+// Busca o histórico diário do universo e grava data/b3.json (ou data/cripto.json).
+//
+// Correção de 08/12/2026: o workflow falhava em 100% das execuções (69/69 desde
+// 05/11/2026) porque a brapi exige token e o segredo BRAPI_TOKEN não estava
+// válido/presente: sem chave só PETR4, MGLU3, VALE3 e ITUB4 respondem, e o
+// benchmark BOVA11 retorna 401 MISSING_TOKEN, derrubando a execução inteira.
+//
+// Nova estratégia (sem chave, custo zero):
+// - B3: Yahoo Finance (chart API pública), símbolo {TICKER}.SA, range=3mo, interval=1d.
+// - Cripto: OKX pública (candles diários {COIN}-USDT) convertidos para BRL pela
+//   cotação USD/BRL do Yahoo (BRL=X). Benchmark: BTC.
+// - Se BRAPI_TOKEN estiver definido, a brapi continua sendo a fonte primária
+//   (comportamento original), e Yahoo/OKX só entram se a brapi falhar com 401/403.
+//
+// Saída: mesmo formato de antes — { fonte, mercado, ts, bench, stocks, falhas, renomes }.
+// Uso de teste: node scripts/fetch-brapi.mjs --symbols BOVA11,PETR4,VALE3
+
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 
-const BASE = process.env.BRAPI_BASE || "https://brapi.dev"; // sobrescrito só nos testes
 const TOKEN = process.env.BRAPI_TOKEN || "";
+const RANGE = "3mo";
+const MAX_TENT = 4;
+const LOTE = 20;
+
 const args0 = process.argv.slice(2);
 const MERCADO = args0.includes("--mercado") && args0[args0.indexOf("--mercado") + 1] === "cripto" ? "cripto" : "b3";
 const CONF = {
-  b3:     { bench: "BOVA11", univ: "../data/universo.txt", out: "../data/b3.json" },
-  cripto: { bench: "BTC",    univ: "../data/cripto.txt",   out: "../data/cripto.json" },
+  b3: { bench: "BOVA11", univ: "../data/universo.txt", out: "../data/b3.json" },
+  cripto: { bench: "BTC", univ: "../data/cripto.txt", out: "../data/cripto.json" },
 }[MERCADO];
 const BENCH = CONF.bench;
-const LOTE = 20;          // máx. de símbolos por chamada
-const RANGE = "3mo";      // limite do plano gratuito
-const MAX_TENT = 4;
+const args = Object.fromEntries(args0.reduce((a, x, i, arr) => (x.startsWith("--") ? a.concat([[x.slice(2), arr[i + 1]]]) : a), []));
 
-const args = Object.fromEntries(process.argv.slice(2).reduce((a, x, i, arr) => (x.startsWith("--") ? a.concat([[x.slice(2), arr[i + 1]]]) : a), []));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const num = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
 
-export class BrapiError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+export class FonteError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
 
-async function chamar(path, params, tent = 0) {
-  const url = new URL(path, BASE);
-  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
-  const headers = { Accept: "application/json" };
-  if (TOKEN) headers.Authorization = `Bearer ${TOKEN}`;
-  const r = await fetch(url, { headers });
+async function getJson(url, headers = {}, tent = 0) {
+  let r;
+  try {
+    r = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0", ...headers } });
+  } catch (e) {
+    if (tent < MAX_TENT) { await sleep(2 ** tent * 1000); return getJson(url, headers, tent + 1); }
+    throw new FonteError(0, `rede: ${e.message}`);
+  }
+  if (r.status === 429 && tent < MAX_TENT) { await sleep(2 ** tent * 2000); return getJson(url, headers, tent + 1); }
   let body = null;
   try { body = await r.json(); } catch { /* corpo vazio ou não-JSON */ }
-  const msg = body?.message || body?.error?.message || (typeof body?.error === "string" ? body.error : "") || r.statusText;
-  if (r.status === 429) {
-    if (tent >= MAX_TENT) throw new BrapiError(429, `cota ou limite simultâneo esgotado após ${MAX_TENT} tentativas: ${msg}`);
-    const ra = Number(r.headers.get("retry-after"));
-    const espera = Number.isFinite(ra) && ra >= 0 ? ra : 2 ** tent * 2;
-    console.warn(`429 — aguardando ${espera}s (Retry-After) …`);
-    await sleep(espera * 1000);
-    return chamar(path, params, tent + 1);
+  if (!r.ok) {
+    const msg = body?.message || body?.error?.description || body?.error?.message || r.statusText;
+    throw new FonteError(r.status, msg);
   }
-  if (r.status === 401) throw new BrapiError(401, `chave ausente ou inválida (BRAPI_TOKEN): ${msg}`);
-  if (r.status === 403) throw new BrapiError(403, `o plano não inclui estes dados: ${msg}`);
-  if (r.status === 404) throw new BrapiError(404, msg || "não encontrado");
-  if (!r.ok) throw new BrapiError(r.status, msg);
   return body;
 }
 
-// Normaliza um item de results[] tolerando as variações documentadas e campos null.
-export function normalizar(item) {
-  const sym = item?.symbol || item?.requestedSymbol || item?.coin;
-  const serie = item?.data?.historicalDataPrice ?? item?.historicalDataPrice ?? item?.data?.prices ?? item?.prices ?? [];
+// ---------- Yahoo (B3 e câmbio) ----------
+async function yahooBars(symbol) {
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${RANGE}&interval=1d`;
+  const body = await getJson(url);
+  const res = body?.chart?.result?.[0];
+  if (!res) throw new FonteError(404, `Yahoo sem dados para ${symbol}`);
+  const ts = res.timestamp || [];
+  const q = res.indicators?.quote?.[0] || {};
   const bars = [];
-  for (const p of Array.isArray(serie) ? serie : []) {
-    const o = num(p?.open), h = num(p?.high), l = num(p?.low), c = num(p?.close ?? p?.adjustedClose);
-    if (o === null || h === null || l === null || c === null) continue; // barra incompleta é descartada
-    const d = typeof p.date === "number" ? p.date : Math.floor(Date.parse(p.date) / 1000);
-    if (!Number.isFinite(d)) continue;
-    bars.push({ d, o, h, l, c, v: num(p?.volume) ?? 0 });
+  for (let i = 0; i < ts.length; i++) {
+    const o = num(q.open?.[i]), h = num(q.high?.[i]), l = num(q.low?.[i]), c = num(q.close?.[i]);
+    if (o === null || h === null || l === null || c === null) continue;
+    bars.push({ d: ts[i], o, h, l, c, v: num(q.volume?.[i]) ?? 0 });
   }
   bars.sort((a, b) => a.d - b.d);
-  const nome = item?.data?.shortName ?? item?.shortName ?? item?.data?.longName ?? item?.longName ?? item?.coinName ?? sym;
-  const renome = item?.changed && item?.requestedSymbol && item?.symbol && item.requestedSymbol !== item.symbol
-    ? { de: item.requestedSymbol, para: item.symbol } : null;
-  return { pedido: item?.requestedSymbol || item?.coin || sym, t: sym, nome, bars, renome, erro: item?.error ? (item?.message || String(item.error)) : null };
+  return { nome: res.meta?.shortName || res.meta?.longName || symbol, bars };
 }
 
-async function lote(symbols) {
-  if (MERCADO === "cripto") {
-    const body = await chamar("/api/v2/crypto", { coin: symbols.join(","), currency: "BRL", range: RANGE, interval: "1d" });
-    return (body?.coins ?? []).map(normalizar);
+let usdBrlCache = null;
+async function usdBrl() {
+  if (usdBrlCache) return usdBrlCache;
+  const { bars } = await yahooBars("BRL=X");
+  usdBrlCache = bars.at(-1)?.c;
+  if (!usdBrlCache) throw new FonteError(0, "USD/BRL indisponível no Yahoo");
+  return usdBrlCache;
+}
+
+// ---------- OKX (cripto, candles diários UTC) ----------
+async function okxBars(coin) {
+  const fx = await usdBrl();
+  const inst = `${coin}-USDT`;
+  let after = null;
+  const rows = [];
+  while (rows.length < 100) {
+    const p = new URLSearchParams({ instId: inst, bar: "1Dutc", limit: "100" });
+    if (after) p.set("after", String(after));
+    const body = await getJson(`https://www.okx.com/api/v5/market/history-candles?${p}`);
+    const d = body?.data || [];
+    if (!d.length) break;
+    rows.push(...d);
+    after = Number(d.at(-1)[0]);
+    if (d.length < 100) break;
   }
-  const body = await chamar("/api/v2/stocks/historical", { symbols: symbols.join(","), range: RANGE, interval: "1d", sortOrder: "asc" });
-  return (body?.results ?? []).map(normalizar);
+  if (!rows.length) throw new FonteError(404, `OKX sem dados para ${inst}`);
+  const now = Date.now();
+  const bars = rows
+    .map((x) => ({ d: Math.floor(Number(x[0]) / 1000), o: Number(x[1]) * fx, h: Number(x[2]) * fx, l: Number(x[3]) * fx, c: Number(x[4]) * fx, v: Number(x[5]) || 0 }))
+    .filter((b) => b.d * 1000 + 86400000 <= now) // só candles diários fechados
+    .sort((a, b) => a.d - b.d);
+  return { nome: coin, bars };
+}
+
+// ---------- brapi (primária apenas se houver token) ----------
+async function brapiLote(symbols) {
+  const path = MERCADO === "cripto" ? "/api/v2/crypto" : "/api/v2/stocks/historical";
+  const params = MERCADO === "cripto"
+    ? { coin: symbols.join(","), currency: "BRL", range: RANGE, interval: "1d" }
+    : { symbols: symbols.join(","), range: RANGE, interval: "1d", sortOrder: "asc" };
+  const url = new URL(path, "https://brapi.dev");
+  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+  const body = await getJson(url.toString(), { Authorization: `Bearer ${TOKEN}` });
+  const items = MERCADO === "cripto" ? (body?.coins ?? []) : (body?.results ?? []);
+  return items.map((item) => {
+    const sym = item?.symbol || item?.requestedSymbol || item?.coin;
+    const serie = item?.data?.historicalDataPrice ?? item?.historicalDataPrice ?? [];
+    const bars = [];
+    for (const p of Array.isArray(serie) ? serie : []) {
+      const o = num(p?.open), h = num(p?.high), l = num(p?.low), c = num(p?.close ?? p?.adjustedClose);
+      if (o === null || h === null || l === null || c === null) continue;
+      const d = typeof p.date === "number" ? p.date : Math.floor(Date.parse(p.date) / 1000);
+      if (Number.isFinite(d)) bars.push({ d, o, h, l, c, v: num(p?.volume) ?? 0 });
+    }
+    bars.sort((a, b) => a.d - b.d);
+    return { pedido: item?.requestedSymbol || item?.coin || sym, t: sym, nome: item?.data?.shortName ?? item?.shortName ?? sym, bars, renome: null, erro: item?.error ? (item?.message || String(item.error)) : null };
+  });
+}
+
+async function buscarUm(sym) {
+  if (TOKEN) {
+    try {
+      const [r] = await brapiLote([sym]);
+      if (r && !r.erro && r.bars.length >= 25) return r;
+      if (r?.erro) throw new FonteError(0, r.erro);
+    } catch (e) {
+      if (e.status !== 401 && e.status !== 403) throw e;
+      console.warn(`brapi ${e.status} em ${sym} — usando fonte sem chave`);
+    }
+  }
+  const { nome, bars } = MERCADO === "cripto" ? await okxBars(sym) : await yahooBars(`${sym}.SA`);
+  return { pedido: sym, t: sym, nome, bars, renome: null, erro: null };
 }
 
 export async function buscarTodos(lista) {
   const ok = new Map(), falhas = [], renomes = [];
-  for (let i = 0; i < lista.length; i += LOTE) { // sequencial: plano gratuito aceita 1 requisição simultânea
-    const grupo = lista.slice(i, i + LOTE);
-    let res;
-    try { res = await lote(grupo); }
-    catch (e) {
-      if (e.status === 401 || e.status === 403) throw e;
-      if (e.status === 404 && grupo.length > 1) { // lote recusado por um ticker: refaz um a um
-        res = [];
-        for (const s of grupo) {
-          try { res.push(...(await lote([s]))); }
-          catch (e2) { if (e2.status === 401 || e2.status === 403) throw e2; falhas.push(`${s}: ${e2.status || ""} ${e2.message}`.trim()); }
-        }
-      } else { grupo.forEach((s) => falhas.push(`${s}: ${e.status || ""} ${e.message}`.trim())); continue; }
+  for (const sym of lista) {
+    try {
+      const r = await buscarUm(sym);
+      if (r.bars.length < 25) { falhas.push(`${sym}: histórico curto (${r.bars.length} pregões)`); continue; }
+      ok.set(sym, r);
+    } catch (e) {
+      falhas.push(`${sym}: ${e.status || ""} ${e.message}`.trim());
     }
-    for (const r of res) {
-      if (r.renome) renomes.push(r.renome);
-      if (r.erro) { falhas.push(`${r.pedido}: ${r.erro}`); continue; }
-      if (r.bars.length < 25) { falhas.push(`${r.pedido}: histórico curto (${r.bars.length} pregões)`); continue; }
-      ok.set(r.pedido, r);
-    }
-    for (const s of grupo) if (!ok.has(s) && !falhas.some((f) => f.startsWith(s + ":"))) falhas.push(`${s}: sem dados na resposta`);
+    await sleep(120); // gentileza com as fontes públicas
   }
   return { ok, falhas, renomes };
 }
@@ -117,15 +175,13 @@ export function parseUniverso(txt) {
 }
 
 async function main() {
-  if (!TOKEN && !args.symbols) console.warn("BRAPI_TOKEN não definida: só PETR4, MGLU3, VALE3 e ITUB4 respondem sem chave.");
-  if (args.symbols) { // modo teste: imprime a resposta normalizada
-    const { ok, falhas, renomes } = await buscarTodos(args.symbols.split(",").map((s) => s.trim().toUpperCase()));
+  if (args.symbols) {
+    const { ok, falhas } = await buscarTodos(args.symbols.split(",").map((s) => s.trim().toUpperCase()));
     for (const r of ok.values()) {
       const u = r.bars.at(-1);
       console.log(`${r.t} (${r.nome}): ${r.bars.length} pregões · último ${new Date(u.d * 1000).toISOString().slice(0, 10)} O ${u.o} H ${u.h} L ${u.l} C ${u.c} V ${u.v}`);
     }
     if (falhas.length) console.log("Falhas:", falhas);
-    if (renomes.length) console.log("Renomeados:", renomes);
     return;
   }
   const univ = parseUniverso(await readFile(new URL(CONF.univ, import.meta.url), "utf8")).filter((u) => u.t !== BENCH);
@@ -135,11 +191,11 @@ async function main() {
   if (!bench) throw new Error(`${BENCH} indisponível — sem benchmark não há rotação setorial. Falhas: ${falhas.join("; ")}`);
   const stocks = [...ok.values()].filter((r) => r.pedido !== BENCH)
     .map((r) => ({ t: r.t, nome: r.nome, setor: setorDe.get(r.pedido) || "Outros", bars: r.bars }));
-  const out = { fonte: "brapi", mercado: MERCADO, ts: Date.now(), bench: { t: BENCH, nome: bench.nome, setor: "Referência", bars: bench.bars }, stocks, falhas, renomes };
+  const out = { fonte: TOKEN ? "brapi/yahoo-okx" : "yahoo-okx", mercado: MERCADO, ts: Date.now(), bench: { t: BENCH, nome: bench.nome, setor: "Referência", bars: bench.bars }, stocks, falhas, renomes };
   const arq = args.out || new URL(CONF.out, import.meta.url).pathname;
   await mkdir(dirname(arq), { recursive: true });
   await writeFile(arq, JSON.stringify(out));
-  console.log(`OK: ${stocks.length} ações + ${BENCH} → ${arq}. Falhas: ${falhas.length}. Renomeados: ${renomes.length}.`);
+  console.log(`OK: ${stocks.length} ativos + ${BENCH} → ${arq}. Falhas: ${falhas.length}.`);
   if (falhas.length) console.log(falhas.join("\n"));
 }
 
