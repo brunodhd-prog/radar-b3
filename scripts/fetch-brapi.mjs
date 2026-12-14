@@ -20,7 +20,7 @@ import { dirname } from "node:path";
 
 const TOKEN = process.env.BRAPI_TOKEN || "";
 const RANGE = "3mo";
-const MAX_TENT = 4;
+const MAX_TENT = 2;
 const LOTE = 20;
 
 const args0 = process.argv.slice(2);
@@ -40,7 +40,7 @@ export class FonteError extends Error { constructor(status, msg) { super(msg); t
 async function getJson(url, headers = {}, tent = 0) {
   let r;
   try {
-    r = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0", ...headers } });
+    r = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0", ...headers }, signal: AbortSignal.timeout(20000) });
   } catch (e) {
     if (tent < MAX_TENT) { await sleep(2 ** tent * 1000); return getJson(url, headers, tent + 1); }
     throw new FonteError(0, `rede: ${e.message}`);
@@ -57,8 +57,13 @@ async function getJson(url, headers = {}, tent = 0) {
 
 // ---------- Yahoo (B3 e câmbio) ----------
 async function yahooBars(symbol) {
-  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${RANGE}&interval=1d`;
-  const body = await getJson(url);
+  let body;
+  try {
+    body = await getJson(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${RANGE}&interval=1d`);
+  } catch (e) {
+    if (e.status !== 429 && e.status !== 403 && e.status !== 0) throw e;
+    body = await getJson(`https://query2.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${RANGE}&interval=1d`);
+  }
   const res = body?.chart?.result?.[0];
   if (!res) throw new FonteError(404, `Yahoo sem dados para ${symbol}`);
   const ts = res.timestamp || [];
@@ -139,8 +144,7 @@ async function buscarUm(sym) {
       if (r && !r.erro && r.bars.length >= 25) return r;
       if (r?.erro) throw new FonteError(0, r.erro);
     } catch (e) {
-      if (e.status !== 401 && e.status !== 403) throw e;
-      console.warn(`brapi ${e.status} em ${sym} — usando fonte sem chave`);
+      console.warn(`brapi ${e.status || ""} em ${sym} (${e.message}) — usando fonte sem chave`);
     }
   }
   const { nome, bars } = MERCADO === "cripto" ? await okxBars(sym) : await yahooBars(`${sym}.SA`);
